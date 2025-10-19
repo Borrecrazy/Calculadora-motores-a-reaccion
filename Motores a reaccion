@@ -1,0 +1,399 @@
+import math
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.optimize import fsolve
+
+class PropulsionCalculator:
+    def __init__(self):
+        # Constantes generales
+        self.R = 287  # J/(kg·K) - Constante de los gases para aire
+        self.gamma_air = 1.4  # Relación de calores específicos para aire
+        self.gamma_hot = 1.35  # Relación de calores específicos para gases calientes
+        self.cp_air = self.gamma_air * self.R / (self.gamma_air - 1)  # Calor específico a presión constante
+        self.Q_R = 45000 * 1000  # kJ/kg a J/kg - Poder calorífico del combustible
+        
+        # Eficiencias típicas de componentes
+        self.efficiencies = {
+            'diffuser': 0.97,
+            'compressor': 0.85,
+            'burner': 0.85,
+            'turbine': 0.90,
+            'nozzle': 1.00,
+            'fan': 0.85,
+            'mechanical': 0.97
+        }
+        
+        # Condiciones atmosféricas estándar
+        self.atmospheric_conditions = {
+            'sea_level': {'pressure': 101300, 'temperature': 288.2},
+            '40000_ft': {'pressure': 18750, 'temperature': 216.7},
+            '60000_ft': {'pressure': 7170, 'temperature': 216.7},
+            '80000_ft': {'pressure': 2097, 'temperature': 216.7}
+        }
+    
+    def calculate_stagnation_conditions(self, P, T, M, gamma=None):
+        """Calcula condiciones de estancamiento"""
+        if gamma is None:
+            gamma = self.gamma_air
+            
+        T0 = T * (1 + (gamma - 1) / 2 * M**2)
+        P0 = P * (1 + (gamma - 1) / 2 * M**2)**(gamma / (gamma - 1))
+        rho0 = (P0 / (self.R * T0))
+        
+        return T0, P0, rho0
+    
+    def calculate_speed_of_sound(self, T, gamma=None):
+        """Calcula la velocidad del sonido"""
+        if gamma is None:
+            gamma = self.gamma_air
+        return math.sqrt(gamma * self.R * T)
+
+class RamjetCalculator(PropulsionCalculator):
+    def __init__(self):
+        super().__init__()
+    
+    def ideal_ramjet(self, M, T_a, P_a, T04_T0a, Q_R=None):
+        """Calcula parámetros para un Ramjet ideal"""
+        if Q_R is None:
+            Q_R = self.Q_R
+            
+        # Condiciones de estancamiento a la entrada
+        T0a, P0a, _ = self.calculate_stagnation_conditions(P_a, T_a, M)
+        
+        # Relación combustible-aire
+        f = (T04_T0a - 1) / (Q_R / (self.cp_air * T0a) - T04_T0a)
+        
+        # Velocidad de salida
+        u = M * self.calculate_speed_of_sound(T_a)
+        u_e = math.sqrt(T04_T0a) * u
+        
+        # Empuje específico
+        F_mdot_a = (1 + f) * u_e - u
+        
+        # Consumo específico de combustible
+        TSFC = f / F_mdot_a if F_mdot_a != 0 else float('inf')
+        
+        return {
+            'f': f,
+            'F_mdot_a': F_mdot_a,
+            'TSFC': TSFC,
+            'u_e': u_e,
+            'T0a': T0a,
+            'P0a': P0a
+        }
+    
+    def real_ramjet(self, M, T_a, P_a, T04_T0a, r_d, r_c, r_n, Q_R=None):
+        """Calcula parámetros para un Ramjet real con pérdidas"""
+        if Q_R is None:
+            Q_R = self.Q_R
+            
+        # Condiciones de estancamiento a la entrada
+        T0a, P0a, _ = self.calculate_stagnation_conditions(P_a, T_a, M)
+        
+        # Relación combustible-aire considerando eficiencia del quemador
+        eta_b = self.efficiencies['burner']
+        f = (T04_T0a - 1) / (eta_b * Q_R / (self.cp_air * T0a) - T04_T0a)
+        
+        # Parámetro m
+        m = (1 + (self.gamma_air - 1) / 2 * M**2) * (r_d * r_c * P_a / P_a)**((self.gamma_air - 1) / self.gamma_air)
+        
+        # Velocidades
+        u = M * self.calculate_speed_of_sound(T_a)
+        u_e = (1 + f) * math.sqrt(2 * self.gamma_air * self.R * T0a * T04_T0a * (m - 1) / ((self.gamma_air - 1) * m))
+        
+        # Empuje específico
+        F_mdot_a = (1 + f) * u_e - u
+        
+        # Consumo específico de combustible
+        TSFC = f / F_mdot_a if F_mdot_a != 0 else float('inf')
+        
+        return {
+            'f': f,
+            'F_mdot_a': F_mdot_a,
+            'TSFC': TSFC,
+            'u_e': u_e,
+            'm': m
+        }
+
+class TurbojetCalculator(PropulsionCalculator):
+    def __init__(self):
+        super().__init__()
+    
+    def calculate_turbojet(self, M, altitude, T04, p_ratio_comp, p_ratio_burner=0.95):
+        """Calcula parámetros para un Turbojet"""
+        # Condiciones atmosféricas
+        if altitude == 'sea_level':
+            P_a = self.atmospheric_conditions['sea_level']['pressure']
+            T_a = self.atmospheric_conditions['sea_level']['temperature']
+        elif altitude == '40000_ft':
+            P_a = self.atmospheric_conditions['40000_ft']['pressure']
+            T_a = self.atmospheric_conditions['40000_ft']['temperature']
+        elif altitude == '60000_ft':
+            P_a = self.atmospheric_conditions['60000_ft']['pressure']
+            T_a = self.atmospheric_conditions['60000_ft']['temperature']
+        else:  # 80000_ft
+            P_a = self.atmospheric_conditions['80000_ft']['pressure']
+            T_a = self.atmospheric_conditions['80000_ft']['temperature']
+        
+        # Eficiencias
+        eta_d = self.efficiencies['diffuser']
+        eta_c = self.efficiencies['compressor']
+        eta_b = self.efficiencies['burner']
+        eta_t = self.efficiencies['turbine']
+        eta_n = self.efficiencies['nozzle']
+        
+        # Punto 1: Difusor
+        T02 = T_a * (1 + (self.gamma_air - 1) / 2 * M**2)
+        P02 = P_a * (1 + eta_d * (T02 / T_a - 1))**(self.gamma_air / (self.gamma_air - 1))
+        
+        # Punto 2: Compresor
+        T03 = T02 * (1 + (1 / eta_c) * (p_ratio_comp**((self.gamma_air - 1) / self.gamma_air) - 1))
+        P03 = P02 * p_ratio_comp
+        
+        # Punto 3: Cámara de combustión
+        f = (T04 / T03 - 1) / (self.Q_R / (self.cp_air * T03) - T04 / T03)
+        P04 = P03 * p_ratio_burner
+        
+        # Punto 4: Turbina
+        # Balance de energía entre compresor y turbina
+        T05 = T04 - (T03 - T02)
+        P05 = P04 * (1 - (1 / eta_t) * (1 - T05 / T04))**(self.gamma_hot / (self.gamma_hot - 1))
+        
+        # Punto 5: Tobera
+        P06 = P05
+        T06 = T05
+        
+        # Velocidad de salida
+        u = M * self.calculate_speed_of_sound(T_a)
+        pressure_ratio_nozzle = P_a / P06
+        u_e = math.sqrt(2 * eta_n * (self.gamma_hot / (self.gamma_hot - 1)) * self.R * T06 * 
+                       (1 - pressure_ratio_nozzle**((self.gamma_hot - 1) / self.gamma_hot)))
+        
+        # Empuje específico y TSFC
+        F_mdot_a = (1 + f) * u_e - u
+        TSFC = f / F_mdot_a
+        
+        return {
+            'f': f,
+            'F_mdot_a': F_mdot_a,
+            'TSFC': TSFC,
+            'u_e': u_e,
+            'T02': T02, 'P02': P02,
+            'T03': T03, 'P03': P03,
+            'T04': T04, 'P04': P04,
+            'T05': T05, 'P05': P05,
+            'T06': T06, 'P06': P06
+        }
+
+class TurbofanCalculator(PropulsionCalculator):
+    def __init__(self):
+        super().__init__()
+    
+    def calculate_turbofan(self, M, altitude, T04, p_ratio_comp, p_ratio_fan, bypass_ratio):
+        """Calcula parámetros para un Turbofán"""
+        # Condiciones atmosféricas
+        if altitude == 'sea_level':
+            P_a = self.atmospheric_conditions['sea_level']['pressure']
+            T_a = self.atmospheric_conditions['sea_level']['temperature']
+        elif altitude == '40000_ft':
+            P_a = self.atmospheric_conditions['40000_ft']['pressure']
+            T_a = self.atmospheric_conditions['40000_ft']['temperature']
+        else:  # 60000_ft
+            P_a = self.atmospheric_conditions['60000_ft']['pressure']
+            T_a = self.atmospheric_conditions['60000_ft']['temperature']
+        
+        # Eficiencias
+        eta_d = self.efficiencies['diffuser']
+        eta_c = self.efficiencies['compressor']
+        eta_f = self.efficiencies['fan']
+        eta_b = self.efficiencies['burner']
+        eta_t = self.efficiencies['turbine']
+        eta_n = self.efficiencies['nozzle']
+        eta_m = self.efficiencies['mechanical']
+        
+        B = bypass_ratio  # Relación de derivación
+        
+        # Punto 1: Difusor
+        T02 = T_a * (1 + (self.gamma_air - 1) / 2 * M**2)
+        P02 = P_a * (1 + eta_d * (T02 / T_a - 1))**(self.gamma_air / (self.gamma_air - 1))
+        
+        # Punto 2: Compresor
+        T03 = T02 * (1 + (1 / eta_c) * (p_ratio_comp**((self.gamma_air - 1) / self.gamma_air) - 1))
+        P03 = P02 * p_ratio_comp
+        
+        # Punto 3: Cámara de combustión
+        f = (T04 / T03 - 1) / (self.Q_R / (self.cp_air * T03) - T04 / T03)
+        P04 = P03 * 0.95  # Pérdida de presión típica en quemador
+        
+        # Punto 4: Turbina
+        # Balance de energía considerando el fan
+        T08 = T02 * (1 + (1 / eta_f) * (p_ratio_fan**((self.gamma_air - 1) / self.gamma_air) - 1))
+        T05 = T04 - (T03 - T02) - B * (T08 - T02)
+        P05 = P04 * (1 - (1 / eta_t) * (1 - T05 / T04))**(self.gamma_hot / (self.gamma_hot - 1))
+        
+        # Punto 5: Tobera del núcleo
+        T06 = T05
+        P06 = P05
+        u_c = math.sqrt(2 * eta_n * (self.gamma_hot / (self.gamma_hot - 1)) * self.R * T06 * 
+                       (1 - (P_a / P06)**((self.gamma_hot - 1) / self.gamma_hot)))
+        
+        # Punto 6: Tobera del fan
+        P08 = P02 * p_ratio_fan
+        u_cf = math.sqrt(2 * eta_n * (self.gamma_air / (self.gamma_air - 1)) * self.R * T08 * 
+                        (1 - (P_a / P08)**((self.gamma_air - 1) / self.gamma_air)))
+        
+        # Velocidad de vuelo
+        u = M * self.calculate_speed_of_sound(T_a)
+        
+        # Empuje específico y TSFC
+        F_mdot_a = (1 + f) * u_c + B * u_cf - (1 + B) * u
+        TSFC = f / F_mdot_a
+        
+        return {
+            'f': f,
+            'F_mdot_a': F_mdot_a,
+            'TSFC': TSFC,
+            'u_c': u_c,
+            'u_cf': u_cf,
+            'B': B,
+            'T02': T02, 'P02': P02,
+            'T03': T03, 'P03': P03,
+            'T04': T04, 'P04': P04,
+            'T05': T05, 'P05': P05,
+            'T06': T06, 'P06': P06,
+            'T08': T08, 'P08': P08
+        }
+
+# Función principal para usar las calculadoras
+def main():
+    print("CALCULADORA DE PROPULSIÓN PARA MOTORES A REACCIÓN")
+    print("=" * 50)
+    
+    # Crear instancias de las calculadoras
+    ramjet_calc = RamjetCalculator()
+    turbojet_calc = TurbojetCalculator()
+    turbofan_calc = TurbofanCalculator()
+    
+    while True:
+        print("\nSeleccione el tipo de motor:")
+        print("1. Ramjet")
+        print("2. Turbojet")
+        print("3. Turbofán")
+        print("4. Salir")
+        
+        choice = input("Ingrese su opción (1-4): ")
+        
+        if choice == '1':
+            print("\n--- CÁLCULO PARA RAMJET ---")
+            try:
+                M = float(input("Número de Mach: "))
+                altitude = input("Altitud (sea_level, 40000_ft, 60000_ft, 80000_ft): ")
+                T04_T0a = float(input("Relación T04/T0a: "))
+                
+                if altitude in ramjet_calc.atmospheric_conditions:
+                    P_a = ramjet_calc.atmospheric_conditions[altitude]['pressure']
+                    T_a = ramjet_calc.atmospheric_conditions[altitude]['temperature']
+                else:
+                    P_a = float(input("Presión ambiente (Pa): "))
+                    T_a = float(input("Temperatura ambiente (K): "))
+                
+                # Cálculo para Ramjet ideal
+                result = ramjet_calc.ideal_ramjet(M, T_a, P_a, T04_T0a)
+                
+                print("\nRESULTADOS PARA RAMJET IDEAL:")
+                print(f"Relación combustible-aire (f): {result['f']:.6f}")
+                print(f"Empuje específico (F/ṁ_a): {result['F_mdot_a']:.2f} m/s")
+                print(f"TSFC: {result['TSFC']:.6f} kg/(N·s)")
+                print(f"Velocidad de salida (u_e): {result['u_e']:.2f} m/s")
+                
+            except ValueError:
+                print("Error: Ingrese valores numéricos válidos.")
+        
+        elif choice == '2':
+            print("\n--- CÁLCULO PARA TURBOJET ---")
+            try:
+                M = float(input("Número de Mach: "))
+                altitude = input("Altitud (sea_level, 40000_ft, 60000_ft, 80000_ft): ")
+                T04 = float(input("Temperatura T04 (K): "))
+                p_ratio_comp = float(input("Relación de presión del compresor: "))
+                
+                result = turbojet_calc.calculate_turbojet(M, altitude, T04, p_ratio_comp)
+                
+                print("\nRESULTADOS PARA TURBOJET:")
+                print(f"Relación combustible-aire (f): {result['f']:.6f}")
+                print(f"Empuje específico (F/ṁ_a): {result['F_mdot_a']:.2f} m/s")
+                print(f"TSFC: {result['TSFC']:.6f} kg/(N·s)")
+                print(f"Velocidad de salida (u_e): {result['u_e']:.2f} m/s")
+                
+            except ValueError:
+                print("Error: Ingrese valores numéricos válidos.")
+        
+        elif choice == '3':
+            print("\n--- CÁLCULO PARA TURBOFÁN ---")
+            try:
+                M = float(input("Número de Mach: "))
+                altitude = input("Altitud (sea_level, 40000_ft, 60000_ft): ")
+                T04 = float(input("Temperatura T04 (K): "))
+                p_ratio_comp = float(input("Relación de presión del compresor: "))
+                p_ratio_fan = float(input("Relación de presión del fan: "))
+                bypass_ratio = float(input("Relación de derivación (B): "))
+                
+                result = turbofan_calc.calculate_turbofan(M, altitude, T04, p_ratio_comp, p_ratio_fan, bypass_ratio)
+                
+                print("\nRESULTADOS PARA TURBOFÁN:")
+                print(f"Relación combustible-aire (f): {result['f']:.6f}")
+                print(f"Empuje específico (F/ṁ_a): {result['F_mdot_a']:.2f} m/s")
+                print(f"TSFC: {result['TSFC']:.6f} kg/(N·s)")
+                print(f"Velocidad salida núcleo (u_c): {result['u_c']:.2f} m/s")
+                print(f"Velocidad salida fan (u_cf): {result['u_cf']:.2f} m/s")
+                print(f"Relación de derivación (B): {result['B']}")
+                
+            except ValueError:
+                print("Error: Ingrese valores numéricos válidos.")
+        
+        elif choice == '4':
+            print("¡Hasta luego!")
+            break
+        
+        else:
+            print("Opción no válida. Por favor, seleccione 1-4.")
+
+# Ejemplo de uso con parámetros predefinidos
+def ejemplo_calculos():
+    print("\n" + "="*50)
+    print("EJEMPLOS DE CÁLCULO")
+    print("="*50)
+    
+    ramjet_calc = RamjetCalculator()
+    turbojet_calc = TurbojetCalculator()
+    turbofan_calc = TurbofanCalculator()
+    
+    # Ejemplo Ramjet
+    print("\n--- EJEMPLO RAMJET ---")
+    result_ramjet = ramjet_calc.ideal_ramjet(M=2.0, T_a=216.7, P_a=7170, T04_T0a=6.0)
+    print(f"Ramjet M=2.0, 60000 ft, T04/T0a=6.0")
+    print(f"  f = {result_ramjet['f']:.6f}")
+    print(f"  F/ṁ_a = {result_ramjet['F_mdot_a']:.2f} m/s")
+    print(f"  TSFC = {result_ramjet['TSFC']:.6f} kg/(N·s)")
+    
+    # Ejemplo Turbojet
+    print("\n--- EJEMPLO TURBOJET ---")
+    result_turbojet = turbojet_calc.calculate_turbojet(M=0.85, altitude='40000_ft', T04=1600, p_ratio_comp=25)
+    print(f"Turbojet M=0.85, 40000 ft, T04=1600K, p_ratio=25")
+    print(f"  f = {result_turbojet['f']:.6f}")
+    print(f"  F/ṁ_a = {result_turbojet['F_mdot_a']:.2f} m/s")
+    print(f"  TSFC = {result_turbojet['TSFC']:.6f} kg/(N·s)")
+    
+    # Ejemplo Turbofán
+    print("\n--- EJEMPLO TURBOFÁN ---")
+    result_turbofan = turbofan_calc.calculate_turbofan(M=0.85, altitude='40000_ft', T04=1600, 
+                                                      p_ratio_comp=25, p_ratio_fan=1.8, bypass_ratio=5.0)
+    print(f"Turbofán M=0.85, 40000 ft, T04=1600K, p_ratio_comp=25, p_ratio_fan=1.8, B=5.0")
+    print(f"  f = {result_turbofan['f']:.6f}")
+    print(f"  F/ṁ_a = {result_turbofan['F_mdot_a']:.2f} m/s")
+    print(f"  TSFC = {result_turbofan['TSFC']:.6f} kg/(N·s)")
+
+if __name__ == "__main__":
+    ejemplo_calculos()
+    main()
+  
